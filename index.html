@@ -232,6 +232,9 @@ button.channel-active {
   display: block;
   height: 200px;
   cursor: pointer;
+  /* Backing store is capped at 16384px and upscaled by CSS at deep zoom -
+     nearest-neighbor keeps it sharp instead of bilinear-soft. */
+  image-rendering: pixelated;
 }
 
 .waveform-legend {
@@ -946,6 +949,10 @@ let animFrameId = null;
 let currentMinHz = 20;
 let currentMaxHz = 20000;
 let spectroZoomFactor = 1.0;
+let specHopSize = 128;
+let trackInput = null;
+let waveTrackCssWidth = 0;
+let gonioTimeBufL = null, gonioTimeBufR = null, gonioBufSize = 0;
 let spectroGainVal = 1.4;
 let useMelScale = true;
 
@@ -1145,7 +1152,12 @@ function initWebAudio() {
   analyserR.minDecibels = -100;
   analyserR.maxDecibels = 0;
 
-  mediaSource.connect(rawSplitter);
+  // Single input hub: the sample-accurate AudioBufferSource (and legacy element)
+  // feed this node so all analysers/routing behave identically.
+  trackInput = audioCtx.createGain();
+
+  mediaSource.connect(trackInput);
+  trackInput.connect(rawSplitter);
   rawSplitter.connect(analyserL, 0);
   rawSplitter.connect(analyserR, 1);
 
@@ -1154,7 +1166,7 @@ function initWebAudio() {
   gainR = audioCtx.createGain();
   stereoMerger = audioCtx.createChannelMerger(2);
 
-  mediaSource.connect(stereoSplitter);
+  trackInput.connect(stereoSplitter);
   stereoSplitter.connect(gainL, 0);
   stereoSplitter.connect(gainR, 1);
   gainL.connect(stereoMerger, 0, 0);
@@ -1165,7 +1177,7 @@ function initWebAudio() {
   monoGain.channelCountMode = "explicit";
   monoGain.channelInterpretation = "speakers";
 
-  mediaSource.connect(monoGain);
+  trackInput.connect(monoGain);
 
   mainOutputGain = audioCtx.createGain();
   mainOutputGain.channelCount = 2;
@@ -1227,9 +1239,9 @@ function updateChannelUI() {
   else if (channelMode === 'right') btnRightOnly.classList.add('channel-active');
 }
 
-btnStereo.addEventListener('click', () => { channelMode = 'stereo'; updateChannelUI(); if (audioCtx) applyChannelRouting(); if (audioPlayer.paused) drawSpectrumAnalyzer(); });
-btnLeftOnly.addEventListener('click', () => { channelMode = 'left'; updateChannelUI(); if (audioCtx) applyChannelRouting(); if (audioPlayer.paused) drawSpectrumAnalyzer(); });
-btnRightOnly.addEventListener('click', () => { channelMode = 'right'; updateChannelUI(); if (audioCtx) applyChannelRouting(); if (audioPlayer.paused) drawSpectrumAnalyzer(); });
+btnStereo.addEventListener('click', () => { channelMode = 'stereo'; updateChannelUI(); if (audioCtx) applyChannelRouting(); if (!isPlaying) drawSpectrumAnalyzer(); });
+btnLeftOnly.addEventListener('click', () => { channelMode = 'left'; updateChannelUI(); if (audioCtx) applyChannelRouting(); if (!isPlaying) drawSpectrumAnalyzer(); });
+btnRightOnly.addEventListener('click', () => { channelMode = 'right'; updateChannelUI(); if (audioCtx) applyChannelRouting(); if (!isPlaying) drawSpectrumAnalyzer(); });
 
 btnMono.addEventListener('click', () => {
   isMono = !isMono;
@@ -1237,7 +1249,7 @@ btnMono.addEventListener('click', () => {
   btnMono.classList.toggle('active', isMono);
 
   if (audioCtx) applyChannelRouting();
-  if (audioPlayer.paused) drawGoniometer();
+  if (!isPlaying) drawGoniometer();
 });
 
 btnGonioScopeMode.addEventListener('click', () => {
@@ -1250,12 +1262,12 @@ btnGonioScopeMode.addEventListener('click', () => {
     btnGonioScopeMode.innerText = 'Scope: Raw Track View';
     btnGonioScopeMode.classList.remove('active');
   }
-  if (audioPlayer.paused) drawGoniometer();
+  if (!isPlaying) drawGoniometer();
 });
 
 selectRtaBoost.addEventListener('change', (e) => {
   rtaDisplayBoost = parseFloat(e.target.value) || 0;
-  if (audioPlayer.paused) drawSpectrumAnalyzer();
+  if (!isPlaying) drawSpectrumAnalyzer();
 });
 
 function getContainerWidth(el) {
@@ -1264,6 +1276,92 @@ function getContainerWidth(el) {
   const padL = parseFloat(cs.paddingLeft) || 0;
   const padR = parseFloat(cs.paddingRight) || 0;
   return Math.max(200, Math.floor(rect.width - padL - padR - 2));
+}
+
+function getVisualDuration() {
+  // Single source of truth for ALL on-screen time<->pixel mapping.
+  // Waveform slices and spectrogram columns are built from decodedAudioBuffer
+  // samples, so playhead position AND seeks must use the BUFFER duration.
+  // Mixing in the media element's duration (which differs slightly on many
+  // MP3/AAC files due to encoder delay / gapless padding) created a small
+  // percentage error that horizontal zoom magnifies into a visible offset
+  // between the playhead bar and the audio actually playing.
+  return (decodedAudioBuffer && decodedAudioBuffer.duration && isFinite(decodedAudioBuffer.duration))
+    ? decodedAudioBuffer.duration
+    : (audioPlayer.duration || 0);
+}
+
+/* ==========================================================================
+   SAMPLE-ACCURATE PLAYBACK ENGINE (AudioBufferSourceNode)
+   ==========================================================================
+   The old <audio> element timeline is NOT sample-accurate: for VBR MP3s
+   without a proper Xing/seek table the browser estimates the media position
+   from average bitrate, so currentTime drifts up to SECONDS in mid-file
+   while staying correct at 0:00 and at the end. The analyzers are built
+   from decodedAudioBuffer samples, so any element drift shows up as the
+   playhead leading/lagging the audio - worst in the middle of a zoomed
+   view. Playback now runs straight off the decoded buffer with ONE clock:
+   position = offset + (audioCtx.currentTime - startTime). Playhead and
+   audio can no longer disagree. */
+let waSource = null;
+let isPlaying = false;
+let waStartCtxTime = 0;
+let waOffsetAtStart = 0;
+let waPausedAt = 0;
+
+function getPlaybackTime() {
+  if (!audioCtx || !isPlaying) return waPausedAt;
+  return Math.min(waOffsetAtStart + (audioCtx.currentTime - waStartCtxTime), getVisualDuration());
+}
+
+function stopWaSource() {
+  if (waSource) {
+    try {
+      waSource.onended = null;
+      waSource.stop();
+    } catch (err) { /* already stopped */ }
+    try { waSource.disconnect(); } catch (err) {}
+    waSource = null;
+  }
+}
+
+function startPlayback(offsetSec) {
+  if (!decodedAudioBuffer || !audioCtx) return;
+  stopWaSource();
+  const dur = getVisualDuration();
+  const from = Math.max(0, Math.min(dur - 0.01, offsetSec));
+
+  waSource = audioCtx.createBufferSource();
+  waSource.buffer = decodedAudioBuffer;
+  waSource.connect(trackInput);
+
+  waSource.onended = () => {
+    if (!isPlaying) return;
+    isPlaying = false;
+    waPausedAt = getVisualDuration();
+    btnPlayPause.innerText = 'Play';
+    updateOverlays();
+    drawGoniometer();
+    drawSpectrumAnalyzer();
+    drawLevelMeter();
+  };
+
+  waOffsetAtStart = from;
+  waStartCtxTime = audioCtx.currentTime;
+  waSource.start(0, from);
+  isPlaying = true;
+}
+
+function pausePlayback() {
+  if (isPlaying) waPausedAt = getPlaybackTime();
+  stopWaSource();
+  isPlaying = false;
+}
+
+function seekPlayback(sec) {
+  const d = getVisualDuration();
+  waPausedAt = Math.max(0, Math.min(d, sec));
+  if (isPlaying) startPlayback(waPausedAt);
 }
 
 function updateRTACanvasWidth() {
@@ -1291,6 +1389,11 @@ async function loadAudioFile(file) {
     if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
     currentObjectUrl = URL.createObjectURL(file);
     audioPlayer.src = currentObjectUrl;
+
+    // Reset the buffer-source playback engine for the new track
+    stopWaSource();
+    isPlaying = false;
+    waPausedAt = 0;
 
     fileNameDisplay.innerText = `Analyzing "${file.name}"...`;
     btnPlayPause.disabled = true;
@@ -1327,17 +1430,9 @@ async function loadAudioFile(file) {
       btnPlayPause.innerText = 'Pause';
       hideLoading();
 
-      audioPlayer.play().then(() => {
-        if (animFrameId) cancelAnimationFrame(animFrameId);
-        renderLoop();
-      }).catch(err => {
-        console.log("Autoplay waiting for user play action:", err);
-        btnPlayPause.innerText = 'Play';
-        updateOverlays();
-        drawGoniometer();
-        drawSpectrumAnalyzer();
-        drawLevelMeter();
-      });
+      startPlayback(0);
+      if (animFrameId) cancelAnimationFrame(animFrameId);
+      renderLoop();
     });
 
   } catch (err) {
@@ -1378,14 +1473,15 @@ window.addEventListener('drop', (e) => {
 
 btnPlayPause.addEventListener('click', () => {
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
-  if (audioPlayer.paused) {
-    audioPlayer.play();
+  if (!isPlaying) {
+    startPlayback(waPausedAt >= getVisualDuration() - 0.05 ? 0 : waPausedAt);
     btnPlayPause.innerText = 'Pause';
     if (animFrameId) cancelAnimationFrame(animFrameId);
     renderLoop();
   } else {
-    audioPlayer.pause();
+    pausePlayback();
     btnPlayPause.innerText = 'Play';
+    updateOverlays();
   }
 });
 
@@ -1393,19 +1489,23 @@ waveZoom.addEventListener('input', () => {
   waveZoomFactor = parseFloat(waveZoom.value);
   if (!decodedAudioBuffer) return;
 
-  const pct = audioPlayer.duration ? (audioPlayer.currentTime / audioPlayer.duration) : 0;
+  const vDur = getVisualDuration();
+  const pct = vDur ? (getPlaybackTime() / vDur) : 0;
   renderDarwinWaveformToOffscreen();
 
-  const targetW = waveCanvas.width;
+  // scrollLeft is CSS px; center on the track using its exact CSS width
+  // (stored by renderDarwinWaveformToOffscreen - correct even when the
+  // backing store is capped below css*dpr at extreme zoom).
   const containerW = waveScrollArea.clientWidth;
-  waveScrollArea.scrollLeft = Math.max(0, (pct * targetW) - (containerW / 2));
+  waveScrollArea.scrollLeft = Math.max(0, (pct * waveTrackCssWidth) - (containerW / 2));
 });
 
 spectroTimeZoom.addEventListener('input', () => {
   spectroZoomFactor = parseFloat(spectroTimeZoom.value);
   if (!specCols) return;
 
-  const pct = audioPlayer.duration ? (audioPlayer.currentTime / audioPlayer.duration) : 0;
+  const vDur = getVisualDuration();
+  const pct = vDur ? (getPlaybackTime() / vDur) : 0;
   const viewportW = getContainerWidth(specScrollArea);
   const totalTrackWidth = Math.max(viewportW, Math.floor(viewportW * spectroZoomFactor));
 
@@ -1423,9 +1523,15 @@ function renderDarwinWaveformToOffscreen() {
   const baseW = waveBaseWidth;
   const targetW = Math.max(baseW, Math.floor(baseW * waveZoomFactor));
   const dpr = Math.max(1, window.devicePixelRatio || 1);
-  // Use device-pixel backing stores (like spectrogram) for crisp rendering & correct dirty-rect coords
-  const renderW = Math.round(targetW * dpr);
+  // CAP the backing store: a 25x zoom track spans tens of thousands of CSS px.
+  // An uncapped Retina backing store blows past WebKit's 16.7M-pixel canvas
+  // limit (blank/frozen canvas) and its giant layer makes the compositor drag
+  // the goniometer/RTA framerates down every frame. 16384 backing px stays
+  // inside all browser limits; the visible slice is upscaled at extreme zoom.
+  const MAX_WAVE_BACKING_PX = 16384;
+  const renderW = Math.min(Math.round(targetW * dpr), MAX_WAVE_BACKING_PX);
   const renderH = Math.round(200 * dpr);
+  waveTrackCssWidth = targetW;
   offscreenWaveCanvas.width = renderW;
   offscreenWaveCanvas.height = renderH;
   waveCanvas.width = renderW;
@@ -1468,9 +1574,10 @@ function renderDarwinWaveformToOffscreen() {
   }
 
   const scaleFactor = maxTotalRMS > 0 ? (h * 0.88) / maxTotalRMS : 1;
-  // Iterate device pixels (0 to renderW), map to slice index
+  // Iterate backing pixels (0 to renderW), map to slice index
+  const backingPerSlice = renderW / targetW;
   for (let x = 0; x < renderW; x++) {
-    const sliceIdx = Math.min(targetW - 1, Math.floor(x / dpr));
+    const sliceIdx = Math.min(targetW - 1, Math.floor(x / backingPerSlice));
     const { rmsTotal, corr } = slices[sliceIdx];
     // Scale bar height to device pixels
     const barHeight = Math.max(2, Math.round(rmsTotal * scaleFactor));
@@ -1491,8 +1598,120 @@ function renderDarwinWaveformToOffscreen() {
 }
 
 /* ==========================================================================
-   SPECTROGRAM DATA PROCESSING & CHUNKED FFT EXECUTION
+   SPECTROGRAM DATA PROCESSING & MULTICORE FFT EXECUTION
    ========================================================================== */
+// Self-contained FFT worker: the SAME Cooley-Tukey engine and Blackman-Harris
+// window as the main-thread fallback, so results are bit-identical. Column
+// ranges are split across hardwareConcurrency workers (capped at 4) with
+// zero-copy transferable handoff, moving the heavy STFT completely OFF the
+// UI thread and onto multiple cores.
+const FFT_WORKER_SOURCE = `
+class FastFFT {
+  constructor(size) {
+    this.size = size;
+    this.halfSize = size >>> 1;
+    this.reverseTable = new Uint32Array(size);
+    this.cosTable = new Float32Array(this.halfSize);
+    this.sinTable = new Float32Array(this.halfSize);
+    this.real = new Float32Array(size);
+    this.imag = new Float32Array(size);
+    let limit = 1;
+    let bit = size >> 1;
+    while (limit < size) {
+      for (let i = 0; i < limit; i++) {
+        this.reverseTable[i + limit] = this.reverseTable[i] + bit;
+      }
+      limit <<= 1;
+      bit >>= 1;
+    }
+    for (let i = 0; i < this.halfSize; i++) {
+      const angle = -2 * Math.PI * i / size;
+      this.cosTable[i] = Math.cos(angle);
+      this.sinTable[i] = Math.sin(angle);
+    }
+  }
+  transform(realIn, windowTable, magnitudeOut) {
+    const n = this.size;
+    const real = this.real;
+    const imag = this.imag;
+    for (let i = 0; i < n; i++) {
+      const rev = this.reverseTable[i];
+      real[rev] = (realIn[i] || 0) * windowTable[i];
+      imag[rev] = 0;
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const halfLen = len >> 1;
+      const step = n / len;
+      for (let i = 0; i < n; i += len) {
+        for (let j = 0; j < halfLen; j++) {
+          const k = j * step;
+          const re = real[i + j + halfLen] * this.cosTable[k] - imag[i + j + halfLen] * this.sinTable[k];
+          const im = real[i + j + halfLen] * this.sinTable[k] + imag[i + j + halfLen] * this.cosTable[k];
+          real[i + j + halfLen] = real[i + j] - re;
+          imag[i + j + halfLen] = imag[i + j] - im;
+          real[i + j] += re;
+          imag[i + j] += im;
+        }
+      }
+    }
+    const half = this.halfSize;
+    const normFactor = 2.0 / n;
+    for (let k = 0; k < half; k++) {
+      const r = real[k];
+      const m = imag[k];
+      const mag = Math.sqrt(r * r + m * m) * normFactor;
+      const db = 20 * Math.log10(Math.max(1e-5, mag));
+      const norm = Math.max(0, Math.min(1, (db + 100) / 100));
+      magnitudeOut[k] = Math.round(norm * 255);
+    }
+  }
+}
+self.onmessage = function(e) {
+  const msg = e.data;
+  if (!msg || msg.type !== 'run') return;
+  // Buffers arrive TRANSFERRED (raw ArrayBuffers) - wrap them back into
+  // Float32Arrays or every sample reads undefined (all-black spectrogram).
+  const L = new Float32Array(msg.samplesL), R = new Float32Array(msg.samplesR);
+  const fftSize = msg.fftSize, hop = msg.hopSize;
+  const colStart = msg.colStart, total = msg.colCount;
+  const halfFFT = fftSize >> 1;
+  const fastFFT = new FastFFT(fftSize);
+  const windowTable = new Float32Array(fftSize);
+  const a0 = 0.35875, a1 = 0.48829, a2 = 0.14128, a3 = 0.01168;
+  for (let n = 0; n < fftSize; n++) {
+    const term = (2 * Math.PI * n) / (fftSize - 1);
+    windowTable[n] = a0 - a1 * Math.cos(term) + a2 * Math.cos(2 * term) - a3 * Math.cos(3 * term);
+  }
+  const outL = new Uint8Array(total * halfFFT);
+  const outR = new Uint8Array(total * halfFFT);
+  const colDataL = new Float32Array(fftSize);
+  const colDataR = new Float32Array(fftSize);
+  const binsL = new Uint8Array(halfFFT);
+  const binsR = new Uint8Array(halfFFT);
+  let lastPost = -48;
+  for (let i = 0; i < total; i++) {
+    const s = i * hop;
+    for (let n = 0; n < fftSize; n++) {
+      colDataL[n] = L[s + n] || 0;
+      colDataR[n] = R[s + n] || 0;
+    }
+    fastFFT.transform(colDataL, windowTable, binsL);
+    fastFFT.transform(colDataR, windowTable, binsR);
+    outL.set(binsL, i * halfFFT);
+    outR.set(binsR, i * halfFFT);
+    if (i - lastPost >= 48) {
+      lastPost = i;
+      self.postMessage({ type: 'progress', gen: msg.gen, done: i + 1 });
+    }
+  }
+  self.postMessage({ type: 'done', gen: msg.gen, specL: outL.buffer, specR: outR.buffer }, [outL.buffer, outR.buffer]);
+};
+`;
+
+let specAnalysisGen = 0;
+let specAnalysisActive = false;
+let specWatchdog = null;
+
 function processSpectrogramData(buffer, onComplete) {
   const dataL = buffer.getChannelData(0);
   const dataR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : dataL;
@@ -1511,7 +1730,145 @@ function processSpectrogramData(buffer, onComplete) {
   const cols = Math.floor((totalSamples - FFT_SIZE) / hopSize);
   const halfFFT = HALF_FFT;
 
-  runMainThreadChunkedFFT(dataL, dataR, cols, hopSize, halfFFT, onComplete);
+  try {
+    runWorkerPoolFFT(dataL, dataR, cols, hopSize, halfFFT, onComplete);
+  } catch (err) {
+    console.warn('FFT worker pool unavailable - falling back to main thread:', err);
+    runMainThreadChunkedFFT(dataL, dataR, cols, hopSize, halfFFT, onComplete);
+  }
+}
+
+function runWorkerPoolFFT(dataL, dataR, cols, hopSize, halfFFT, onComplete) {
+  const gen = ++specAnalysisGen;
+
+  fullTrackSpecL = new Uint8Array(cols * halfFFT);
+  fullTrackSpecR = new Uint8Array(cols * halfFFT);
+  specCols = cols;
+  specHalfFFT = halfFFT;
+  specHopSize = hopSize;
+  // Data is NOT ready yet: block rendering until the pool completes so a
+  // mid-analysis repaint can never draw (and cache) an all-black frame.
+  specAnalysisActive = true;
+  specRenderState = null;
+
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined') {
+    throw new Error('Workers unsupported in this browser');
+  }
+
+  const blobURL = URL.createObjectURL(new Blob([FFT_WORKER_SOURCE], { type: 'application/javascript' }));
+  const workerCount = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 2, cols));
+  const perWorker = Math.ceil(cols / workerCount);
+
+  const doneByWorker = new Array(workerCount).fill(0);
+  let activeWorkers = 0;
+  let finished = 0;
+  let fellBack = false;
+  const spawnedWorkers = [];
+
+  const finishAll = () => {
+    if (specWatchdog) { clearTimeout(specWatchdog); specWatchdog = null; }
+    URL.revokeObjectURL(blobURL);
+    updateLoading(100, "Analysis Complete! Multicore FFT x" + activeWorkers);
+    setTimeout(() => {
+      specAnalysisActive = false;
+      renderSpectrogramViewport();
+      if (onComplete) onComplete();
+    }, 30);
+  };
+
+  const fallbackToMain = () => {
+    if (fellBack || gen !== specAnalysisGen) return;
+    fellBack = true;
+    if (specWatchdog) { clearTimeout(specWatchdog); specWatchdog = null; }
+    console.warn('FFT worker failure - falling back to main-thread analysis');
+    runMainThreadChunkedFFT(dataL, dataR, cols, hopSize, halfFFT, onComplete);
+  };
+
+  for (let w = 0; w < workerCount; w++) {
+    const c0 = w * perWorker;
+    const c1 = Math.min(cols, c0 + perWorker);
+    if (c1 <= c0) continue;
+
+    // Contiguous sample slice covering this worker's column windows:
+    // [c0*hop .. (c1-1)*hop + FFT). Copied standalone so its buffer can be
+    // transferred with zero-copy handoff.
+    const s0 = c0 * hopSize;
+    const s1 = Math.min(dataL.length, (c1 - 1) * hopSize + FFT_SIZE);
+    const sliceL = dataL.slice(s0, s1);
+    const sliceR = dataR.slice(s0, s1);
+
+    let worker;
+    try {
+      worker = new Worker(blobURL);
+    } catch (err) {
+      fallbackToMain();
+      return;
+    }
+    activeWorkers++;
+    spawnedWorkers.push(worker);
+
+    worker.onmessage = (e) => {
+      const m = e.data;
+      if (!m || m.gen !== gen || fellBack) {
+        // Stale generation (user loaded another file mid-analysis): stop it.
+        try { worker.terminate(); } catch (err4) {}
+        return;
+      }
+      if (m.type === 'progress') {
+        doneByWorker[w] = m.done;
+        let agg = 0;
+        for (let k = 0; k < doneByWorker.length; k++) agg += doneByWorker[k];
+        const pct = Math.round((agg / cols) * 100);
+        updateLoading(35 + Math.round(pct * 0.60), "Analyzing Spectrum - " + activeWorkers + " Cores (" + pct + "%)...");
+        // Healthy workers reset the watchdog as they report progress.
+        armSpecWatchdog(10000 + Math.round(cols * 3));
+      } else if (m.type === 'done') {
+        fullTrackSpecL.set(new Uint8Array(m.specL), c0 * halfFFT);
+        fullTrackSpecR.set(new Uint8Array(m.specR), c0 * halfFFT);
+        try { worker.terminate(); } catch (err2) {}
+        finished++;
+        if (finished >= activeWorkers) finishAll();
+      }
+    };
+
+    worker.onerror = () => {
+      try { worker.terminate(); } catch (err3) {}
+      fallbackToMain();
+    };
+
+    worker.postMessage({
+      type: 'run',
+      gen: gen,
+      fftSize: FFT_SIZE,
+      hopSize: hopSize,
+      colStart: c0,
+      colCount: c1 - c0,
+      samplesL: sliceL.buffer,
+      samplesR: sliceR.buffer
+    }, [sliceL.buffer, sliceR.buffer]);
+  }
+
+  // WATCHDOG: some environments (notably file:// pages with restricted blob
+  // origins) construct workers but silently never run them - no error event,
+  // no messages. If the pool has not finished within a generous estimate -
+  // extended every time a worker reports progress - terminate it and finish
+  // the analysis on the main thread.
+  function watchdogFire() {
+    if (fellBack || gen !== specAnalysisGen) return;
+    console.warn('FFT workers timed out - falling back to main-thread analysis');
+    for (const w of spawnedWorkers) { try { w.terminate(); } catch (err5) {} }
+    fallbackToMain();
+  }
+  function armSpecWatchdog(ms) {
+    if (specWatchdog) clearTimeout(specWatchdog);
+    specWatchdog = setTimeout(watchdogFire, ms);
+  }
+  // First window is intentionally SHORT and flat: healthy workers post their
+  // first progress message within milliseconds regardless of track length
+  // (progress every <=48 columns), so the window must NOT scale with cols -
+  // on file:// setups where workers silently never run, that would stall the
+  // load for many seconds before falling back. Progress re-arms a long window.
+  armSpecWatchdog(1500);
 }
 
 function runMainThreadChunkedFFT(dataL, dataR, cols, hopSize, halfFFT, onComplete) {
@@ -1528,6 +1885,9 @@ function runMainThreadChunkedFFT(dataL, dataR, cols, hopSize, halfFFT, onComplet
   fullTrackSpecR = new Uint8Array(cols * halfFFT);
   specCols = cols;
   specHalfFFT = halfFFT;
+  specHopSize = hopSize;
+  specAnalysisActive = true;
+  specRenderState = null;
 
   const colDataL = new Float32Array(FFT_SIZE);
   const colDataR = new Float32Array(FFT_SIZE);
@@ -1561,8 +1921,9 @@ function runMainThreadChunkedFFT(dataL, dataR, cols, hopSize, halfFFT, onComplet
     if (x < cols) {
       setTimeout(processChunk, 0);
     } else {
-      updateLoading(100, "Analysis Complete!");
+      updateLoading(100, "Done! Main-thread FFT (multicore needs http://localhost)");
       setTimeout(() => {
+        specAnalysisActive = false;
         renderSpectrogramViewport();
         if (onComplete) onComplete();
       }, 30);
@@ -1573,10 +1934,229 @@ function runMainThreadChunkedFFT(dataL, dataR, cols, hopSize, halfFFT, onComplet
 }
 
 /* ==========================================================================
-   CATMULL-ROM CUBIC SPLINE SPECTROGRAM VIEWPORT RENDERER
+   SPECTROGRAM VIEWPORT RENDERER
+   (nearest-column magnification / max-decimation reduction)
    ========================================================================== */
+// Scratch canvases + state for incremental (dirty-strip) scroll rendering:
+// instead of recomputing every visible pixel on each scroll tick, shift the
+// cached offscreen image and recompute ONLY the newly exposed strip.
+const specScratchL = document.createElement('canvas');
+const specScratchR = document.createElement('canvas');
+let specRenderState = null;
+
+// Single source of truth for painting one spectrogram screen column into an
+// ImageData buffer of width bufW at destination column vxDest. Used by BOTH
+// the full viewport renderer and the incremental strip renderer so their
+// output can never diverge.
+function makeSpecColumnPainter(opts) {
+  const bufW = opts.bufW;
+  const pyB_0 = opts.pyB_0;
+  const pyB_1 = opts.pyB_1;
+  const pyB_fy = opts.pyB_fy;
+  const colRatio = opts.colRatio;
+  const halfWinCols = opts.halfWinCols;
+  const dL = opts.dL;
+  const dR = opts.dR;
+
+  return function paintColumn(vxDest, trackX) {
+    const exactCol = trackX * colRatio - halfWinCols;
+
+    // MAGNIFICATION (fewer analysis columns than screen pixels): Catmull-Rom
+    // cubic interpolation across c-1..c+2, IDENTICAL to index.html's proven
+    // renderer so the on-screen character matches at every zoom level.
+    if (colRatio <= 1.0) {
+      const c1 = Math.max(0, Math.min(specCols - 1, Math.floor(exactCol)));
+      const c0 = Math.max(0, c1 - 1);
+      const c2 = Math.min(specCols - 1, c1 + 1);
+      const c3 = Math.min(specCols - 1, c1 + 2);
+
+      const fx = exactCol - Math.floor(exactCol);
+      const fx2 = fx * fx;
+      const fx3 = fx2 * fx;
+
+      const w0 = 0.5 * (-fx + 2.0 * fx2 - fx3);
+      const w1 = 0.5 * (2.0 - 5.0 * fx2 + 3.0 * fx3);
+      const w2 = 0.5 * (fx + 4.0 * fx2 - 3.0 * fx3);
+      const w3 = 0.5 * (-fx2 + fx3);
+
+      const off_0 = c0 * specHalfFFT;
+      const off_1 = c1 * specHalfFFT;
+      const off_2 = c2 * specHalfFFT;
+      const off_3 = c3 * specHalfFFT;
+
+      for (let py = 0; py < pyB_0.length; py++) {
+        const b0 = pyB_0[py];
+        const b1 = pyB_1[py];
+        const fy = pyB_fy[py];
+
+        const v0_L = (fullTrackSpecL[off_0 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_0 + b1] || 0) * fy;
+        const v1_L = (fullTrackSpecL[off_1 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_1 + b1] || 0) * fy;
+        const v2_L = (fullTrackSpecL[off_2 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_2 + b1] || 0) * fy;
+        const v3_L = (fullTrackSpecL[off_3 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_3 + b1] || 0) * fy;
+
+        const valL_raw = w0 * v0_L + w1 * v1_L + w2 * v2_L + w3 * v3_L;
+        const valL = Math.max(0, Math.min(1, (valL_raw / 255.0) * spectroGainVal));
+
+        const v0_R = (fullTrackSpecR[off_0 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_0 + b1] || 0) * fy;
+        const v1_R = (fullTrackSpecR[off_1 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_1 + b1] || 0) * fy;
+        const v2_R = (fullTrackSpecR[off_2 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_2 + b1] || 0) * fy;
+        const v3_R = (fullTrackSpecR[off_3 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_3 + b1] || 0) * fy;
+
+        const valR_raw = w0 * v0_R + w1 * v1_R + w2 * v2_R + w3 * v3_R;
+        const valR = Math.max(0, Math.min(1, (valR_raw / 255.0) * spectroGainVal));
+
+        const off = (py * bufW + vxDest) * 4;
+        const lutIdxL = isNaN(valL) ? 0 : Math.max(0, Math.min(1023, Math.round(valL * 1023)));
+        const lutIdxR = isNaN(valR) ? 0 : Math.max(0, Math.min(1023, Math.round(valR * 1023)));
+
+        const cL = colLUT[lutIdxL] || [0, 0, 0];
+        const cR = colLUT[lutIdxR] || [0, 0, 0];
+
+        dL[off]     = cL[0]; dL[off + 1] = cL[1]; dL[off + 2] = cL[2]; dL[off + 3] = 255;
+        dR[off]     = cR[0]; dR[off + 1] = cR[1]; dR[off + 2] = cR[2]; dR[off + 3] = 255;
+      }
+    } else {
+      const startC = Math.max(0, Math.min(specCols - 1, Math.floor(exactCol)));
+      const endC = Math.max(startC, Math.min(specCols - 1, Math.ceil((trackX + 1) * colRatio)));
+
+      for (let py = 0; py < pyB_0.length; py++) {
+        const b0 = pyB_0[py];
+        const b1 = pyB_1[py];
+        const bf = pyB_fy[py];
+
+        // SAMPLE the analysis column nearest this pixel's CENTER instead of
+        // max-pooling the whole covered span: max() widens every event until
+        // the gaps between columns fill in, which reads as blur/smear at low
+        // zoom. Center sampling keeps events thin and makes the appearance
+        // continuous with the magnification side of the threshold.
+        const cCenter = Math.max(startC, Math.min(endC, Math.round((trackX + 0.5) * colRatio - halfWinCols)));
+        const offset = cCenter * specHalfFFT;
+
+        const rawL = ((fullTrackSpecL[offset + b0] || 0) + ((fullTrackSpecL[offset + b1] || 0) - (fullTrackSpecL[offset + b0] || 0)) * bf);
+        const rawR = ((fullTrackSpecR[offset + b0] || 0) + ((fullTrackSpecR[offset + b1] || 0) - (fullTrackSpecR[offset + b0] || 0)) * bf);
+
+        const valL = Math.max(0, Math.min(1, (rawL / 255.0) * spectroGainVal));
+        const valR = Math.max(0, Math.min(1, (rawR / 255.0) * spectroGainVal));
+
+        const off = (py * bufW + vxDest) * 4;
+        const lutIdxL = isNaN(valL) ? 0 : Math.max(0, Math.min(1023, Math.round(valL * 1023)));
+        const lutIdxR = isNaN(valR) ? 0 : Math.max(0, Math.min(1023, Math.round(valR * 1023)));
+
+        const cL = colLUT[lutIdxL] || [0, 0, 0];
+        const cR = colLUT[lutIdxR] || [0, 0, 0];
+
+        dL[off]     = cL[0]; dL[off + 1] = cL[1]; dL[off + 2] = cL[2]; dL[off + 3] = 255;
+        dR[off]     = cR[0]; dR[off + 1] = cR[1]; dR[off + 2] = cR[2]; dR[off + 3] = 255;
+      }
+    }
+  };
+}
+
+// Recompute only the strip exposed by a small horizontal scroll delta.
+function renderIncrementalSpecScroll(renderW, renderH, dpr, scrollLeft) {
+  const newScrollPx = Math.round(scrollLeft * dpr);
+  const delta = newScrollPx - specRenderState.scrollLeftPx;
+  if (delta === 0) return;
+
+  const m = Math.abs(delta);
+  if (m >= renderW) {
+    // Viewport jumped further than one full width - full repaint is cheaper.
+    specRenderState = null;
+    renderSpectrogramViewport();
+    return;
+  }
+
+  const ctxL = offscreenSpecL.getContext('2d');
+  const ctxR = offscreenSpecR.getContext('2d');
+
+  if (specScratchL.width !== renderW || specScratchL.height !== renderH) {
+    specScratchL.width = renderW; specScratchL.height = renderH;
+    specScratchR.width = renderW; specScratchR.height = renderH;
+  }
+  const sctxL = specScratchL.getContext('2d');
+  const sctxR = specScratchR.getContext('2d');
+  // Never let the shift blits resample - keep every pixel exact.
+  ctxL.imageSmoothingEnabled = false;
+  ctxR.imageSmoothingEnabled = false;
+  sctxL.imageSmoothingEnabled = false;
+  sctxR.imageSmoothingEnabled = false;
+
+  // Shift the cached image via scratch canvases (safe against self-overlap).
+  sctxL.clearRect(0, 0, renderW, renderH);
+  sctxR.clearRect(0, 0, renderW, renderH);
+  sctxL.drawImage(offscreenSpecL, 0, 0);
+  sctxR.drawImage(offscreenSpecR, 0, 0);
+  ctxL.clearRect(0, 0, renderW, renderH);
+  ctxR.clearRect(0, 0, renderW, renderH);
+  if (delta > 0) {
+    ctxL.drawImage(specScratchL, delta, 0, renderW - delta, renderH, 0, 0, renderW - delta, renderH);
+    ctxR.drawImage(specScratchR, delta, 0, renderW - delta, renderH, 0, 0, renderW - delta, renderH);
+  } else {
+    ctxL.drawImage(specScratchL, 0, 0, renderW - m, renderH, m, 0, renderW - m, renderH);
+    ctxR.drawImage(specScratchR, 0, 0, renderW - m, renderH, m, 0, renderW - m, renderH);
+  }
+
+  // Recompute cheap per-render constants (geometry unchanged - same as full).
+  const sampleRate = decodedAudioBuffer.sampleRate || 44100;
+  const binWidth = sampleRate / FFT_SIZE;
+  const pyB_0 = new Uint32Array(renderH);
+  const pyB_1 = new Uint32Array(renderH);
+  const pyB_fy = new Float32Array(renderH);
+
+  const minMel = hzToMel(currentMinHz);
+  const maxMel = hzToMel(currentMaxHz);
+  const melRange = maxMel - minMel;
+  const freqRange = currentMaxHz - currentMinHz;
+
+  for (let py = 0; py < renderH; py++) {
+    const pctY = (renderH > 1) ? (py / (renderH - 1)) : 0;
+    let freq;
+    if (useMelScale) {
+      freq = melToHz(maxMel - pctY * melRange);
+    } else {
+      freq = currentMaxHz - pctY * freqRange;
+    }
+    const exactBin = Math.max(0, Math.min(specHalfFFT - 1, freq / binWidth));
+    const b0 = Math.floor(exactBin);
+    pyB_0[py] = b0;
+    pyB_1[py] = Math.min(specHalfFFT - 1, b0 + 1);
+    pyB_fy[py] = exactBin - b0;
+  }
+
+  const totalRenderTrackW = specRenderState.totalTrackWidth * dpr;
+  const bufLen = decodedAudioBuffer.length;
+  const colRatio = (bufLen > FFT_SIZE && specHopSize > 0)
+    ? (bufLen / specHopSize) / totalRenderTrackW
+    : (specCols - 1) / totalRenderTrackW;
+  const halfWinCols = (bufLen > FFT_SIZE && specHopSize > 0)
+    ? (FFT_SIZE * 0.5) / specHopSize
+    : 0;
+
+  const stripImgL = ctxL.createImageData(m, renderH);
+  const stripImgR = ctxR.createImageData(m, renderH);
+  const paintColumn = makeSpecColumnPainter({
+    bufW: m, pyB_0, pyB_1, pyB_fy, colRatio, halfWinCols,
+    dL: stripImgL.data, dR: stripImgR.data
+  });
+
+  const baseScreenX = (delta > 0) ? renderW - m : 0;
+  for (let vx = 0; vx < m; vx++) paintColumn(vx, newScrollPx + baseScreenX + vx);
+
+  ctxL.putImageData(stripImgL, baseScreenX, 0);
+  ctxR.putImageData(stripImgR, baseScreenX, 0);
+
+  specLCtx.drawImage(offscreenSpecL, 0, 0);
+  specRCtx.drawImage(offscreenSpecR, 0, 0);
+
+  lastPlayheadSlice = null;
+  lastHoverSlicesL = null;
+  lastHoverSlicesR = null;
+  specRenderState.scrollLeftPx = newScrollPx;
+  updateOverlays();
+}
+
 function renderSpectrogramViewport() {
-  if (!fullTrackSpecL || !specCols || !decodedAudioBuffer) return;
+  if (!fullTrackSpecL || !specCols || !decodedAudioBuffer || specAnalysisActive) return;
 
   const cssW = getContainerWidth(specScrollArea);
   const cssH = 300;
@@ -1591,6 +2171,23 @@ function renderSpectrogramViewport() {
   const scrollLeft = specScrollArea.scrollLeft;
   const sampleRate = decodedAudioBuffer.sampleRate || 44100;
   const binWidth = sampleRate / FFT_SIZE;
+
+  // If only scrollLeft changed since the last full render (same zoom, freq
+  // bounds, gain, scale, analysis data), repaint incrementally: shift the
+  // cached image and recompute just the exposed strip.
+  if (specRenderState &&
+      specRenderState.renderW === renderW &&
+      specRenderState.renderH === renderH &&
+      specRenderState.totalTrackWidth === totalTrackWidth &&
+      specRenderState.minHz === currentMinHz &&
+      specRenderState.maxHz === currentMaxHz &&
+      specRenderState.mel === useMelScale &&
+      specRenderState.gain === spectroGainVal &&
+      specRenderState.bufLen === decodedAudioBuffer.length &&
+      specRenderState.specRefL === fullTrackSpecL) {
+    renderIncrementalSpecScroll(renderW, renderH, dpr, scrollLeft);
+    return;
+  }
 
   offscreenSpecL.width = renderW; offscreenSpecL.height = renderH;
   offscreenSpecR.width = renderW; offscreenSpecR.height = renderH;
@@ -1635,97 +2232,31 @@ function renderSpectrogramViewport() {
   }
 
   const totalRenderTrackW = totalTrackWidth * dpr;
-  const colRatio = (specCols - 1) / totalRenderTrackW;
+  // TRUE-TIME AXIS: map device px -> sample -> column directly off the buffer
+  // length, NOT (specCols-1). The old ratio compressed all columns into
+  // [0, total-FFT], skewing mid-track positions by ~FFT/dur of the view width.
+  const bufLen = decodedAudioBuffer ? decodedAudioBuffer.length : 0;
+  const colRatio = (bufLen > FFT_SIZE && specHopSize > 0)
+    ? (bufLen / specHopSize) / totalRenderTrackW
+    : (specCols - 1) / totalRenderTrackW;
   const scrollLeftPx = scrollLeft * dpr;
 
+  // TEMPORAL CENTER ALIGNMENT: column c analyzes samples [c*hop, c*hop+FFT),
+  // so its true timestamp is the WINDOW CENTER (c*hop + FFT/2), not its start.
+  // Mapping columns by start time painted every transient up to one 8192-sample
+  // window (~186 ms @ 44.1 kHz) too early - after deep zoom the playhead sat
+  // over features that sounded later. Subtracting half a window in column
+  // units aligns painted energy with real time.
+  const halfWinCols = (bufLen > FFT_SIZE && specHopSize > 0)
+    ? (FFT_SIZE * 0.5) / specHopSize
+    : 0;
+
+  const paintColumn = makeSpecColumnPainter({
+    bufW: renderW, pyB_0, pyB_1, pyB_fy, colRatio, halfWinCols,
+    dL, dR
+  });
   for (let vx = 0; vx < renderW; vx++) {
-    const trackX = scrollLeftPx + vx;
-    const exactCol = trackX * colRatio;
-
-    if (colRatio <= 1.0) {
-      const c1 = Math.max(0, Math.min(specCols - 1, Math.floor(exactCol)));
-      const c0 = Math.max(0, c1 - 1);
-      const c2 = Math.min(specCols - 1, c1 + 1);
-      const c3 = Math.min(specCols - 1, c1 + 2);
-
-      const fx = exactCol - Math.floor(exactCol);
-      const fx2 = fx * fx;
-      const fx3 = fx2 * fx;
-
-      const w0 = 0.5 * (-fx + 2.0 * fx2 - fx3);
-      const w1 = 0.5 * (2.0 - 5.0 * fx2 + 3.0 * fx3);
-      const w2 = 0.5 * (fx + 4.0 * fx2 - 3.0 * fx3);
-      const w3 = 0.5 * (-fx2 + fx3);
-
-      const off_0 = c0 * specHalfFFT;
-      const off_1 = c1 * specHalfFFT;
-      const off_2 = c2 * specHalfFFT;
-      const off_3 = c3 * specHalfFFT;
-
-      for (let py = 0; py < renderH; py++) {
-        const b0 = pyB_0[py];
-        const b1 = pyB_1[py];
-        const fy = pyB_fy[py];
-
-        const v0_L = (fullTrackSpecL[off_0 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_0 + b1] || 0) * fy;
-        const v1_L = (fullTrackSpecL[off_1 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_1 + b1] || 0) * fy;
-        const v2_L = (fullTrackSpecL[off_2 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_2 + b1] || 0) * fy;
-        const v3_L = (fullTrackSpecL[off_3 + b0] || 0) * (1 - fy) + (fullTrackSpecL[off_3 + b1] || 0) * fy;
-
-        const valL_raw = w0 * v0_L + w1 * v1_L + w2 * v2_L + w3 * v3_L;
-        const valL = Math.max(0, Math.min(1, (valL_raw / 255.0) * spectroGainVal));
-
-        const v0_R = (fullTrackSpecR[off_0 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_0 + b1] || 0) * fy;
-        const v1_R = (fullTrackSpecR[off_1 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_1 + b1] || 0) * fy;
-        const v2_R = (fullTrackSpecR[off_2 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_2 + b1] || 0) * fy;
-        const v3_R = (fullTrackSpecR[off_3 + b0] || 0) * (1 - fy) + (fullTrackSpecR[off_3 + b1] || 0) * fy;
-
-        const valR_raw = w0 * v0_R + w1 * v1_R + w2 * v2_R + w3 * v3_R;
-        const valR = Math.max(0, Math.min(1, (valR_raw / 255.0) * spectroGainVal));
-
-        const off = (py * renderW + vx) * 4;
-        const lutIdxL = isNaN(valL) ? 0 : Math.max(0, Math.min(1023, Math.round(valL * 1023)));
-        const lutIdxR = isNaN(valR) ? 0 : Math.max(0, Math.min(1023, Math.round(valR * 1023)));
-
-        const cL = colLUT[lutIdxL] || [0, 0, 0];
-        const cR = colLUT[lutIdxR] || [0, 0, 0];
-
-        dL[off]     = cL[0]; dL[off + 1] = cL[1]; dL[off + 2] = cL[2]; dL[off + 3] = 255;
-        dR[off]     = cR[0]; dR[off + 1] = cR[1]; dR[off + 2] = cR[2]; dR[off + 3] = 255;
-      }
-    } else {
-      const startC = Math.max(0, Math.min(specCols - 1, Math.floor(exactCol)));
-      const endC = Math.max(startC, Math.min(specCols - 1, Math.ceil((trackX + 1) * colRatio)));
-
-      for (let py = 0; py < renderH; py++) {
-        const b0 = pyB_0[py];
-        const b1 = pyB_1[py];
-        const bf = pyB_fy[py];
-
-        let maxL = 0, maxR = 0;
-
-        for (let c = startC; c <= endC; c++) {
-          const offset = c * specHalfFFT;
-          const valL = ((fullTrackSpecL[offset + b0] || 0) + ((fullTrackSpecL[offset + b1] || 0) - (fullTrackSpecL[offset + b0] || 0)) * bf) / 255;
-          const valR = ((fullTrackSpecR[offset + b0] || 0) + ((fullTrackSpecR[offset + b1] || 0) - (fullTrackSpecR[offset + b0] || 0)) * bf) / 255;
-          if (valL > maxL) maxL = valL;
-          if (valR > maxR) maxR = valR;
-        }
-
-        const valL = Math.max(0, Math.min(1, maxL * spectroGainVal));
-        const valR = Math.max(0, Math.min(1, maxR * spectroGainVal));
-
-        const off = (py * renderW + vx) * 4;
-        const lutIdxL = isNaN(valL) ? 0 : Math.max(0, Math.min(1023, Math.round(valL * 1023)));
-        const lutIdxR = isNaN(valR) ? 0 : Math.max(0, Math.min(1023, Math.round(valR * 1023)));
-
-        const cL = colLUT[lutIdxL] || [0, 0, 0];
-        const cR = colLUT[lutIdxR] || [0, 0, 0];
-
-        dL[off]     = cL[0]; dL[off + 1] = cL[1]; dL[off + 2] = cL[2]; dL[off + 3] = 255;
-        dR[off]     = cR[0]; dR[off + 1] = cR[1]; dR[off + 2] = cR[2]; dR[off + 3] = 255;
-      }
-    }
+    paintColumn(vx, scrollLeftPx + vx);
   }
 
   ctxL.putImageData(imgL, 0, 0);
@@ -1734,6 +2265,19 @@ function renderSpectrogramViewport() {
   specLCtx.drawImage(offscreenSpecL, 0, 0);
   specRCtx.drawImage(offscreenSpecR, 0, 0);
 
+  specRenderState = {
+    renderW: renderW,
+    renderH: renderH,
+    totalTrackWidth: totalTrackWidth,
+    minHz: currentMinHz,
+    maxHz: currentMaxHz,
+    mel: useMelScale,
+    gain: spectroGainVal,
+    bufLen: decodedAudioBuffer.length,
+    specRefL: fullTrackSpecL,
+    scrollLeftPx: Math.round(scrollLeft * dpr)
+  };
+
   lastPlayheadSlice = null;
   lastHoverSlicesL = null;
   lastHoverSlicesR = null;
@@ -1741,8 +2285,16 @@ function renderSpectrogramViewport() {
   updateOverlays();
 }
 
+// Coalesce scroll bursts into one render per animation frame.
+let specScrollRafPending = false;
 specScrollArea.addEventListener('scroll', () => {
-  if (specCols) renderSpectrogramViewport();
+  if (!specCols) return;
+  if (specScrollRafPending) return;
+  specScrollRafPending = true;
+  requestAnimationFrame(() => {
+    specScrollRafPending = false;
+    renderSpectrogramViewport();
+  });
 });
 
 /* ==========================================================================
@@ -1865,25 +2417,26 @@ specCanvas.addEventListener('mousemove', (e) => {
   hoverRTA.x = e.clientX - rect.left;
   hoverRTA.y = e.clientY - rect.top;
   hoverRTA.active = true;
-  if (audioPlayer.paused) drawSpectrumAnalyzer();
+  if (!isPlaying) drawSpectrumAnalyzer();
 });
 specCanvas.addEventListener('mouseleave', () => {
   hoverRTA.active = false;
-  if (audioPlayer.paused) drawSpectrumAnalyzer();
+  if (!isPlaying) drawSpectrumAnalyzer();
 });
 
 /* ==========================================================================
    TIMELINE SEEKING HANDLERS
    ========================================================================== */
 function seekWaveform(clientX) {
-  if (!audioPlayer.duration) return;
+  const vDur = getVisualDuration();
+  if (!vDur) return;
+  // waveCanvas is the full-width scrolling content: getBoundingClientRect()
+  // already includes the scroll offset, and the time axis is linear across it,
+  // so the click fraction is simply x / width. This stays exact even when the
+  // backing store is capped below css*dpr at extreme zoom.
   const rect = waveCanvas.getBoundingClientRect();
-  const dpr = Math.max(1, window.devicePixelRatio || 1);
-  const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width)) * dpr;
-  const scrollLeft = waveScrollArea.scrollLeft;
-  const totalTrackWidth = waveCanvas.width;
-  const globalX = Math.round(scrollLeft * dpr) + clickX;
-  const pct = Math.max(0, Math.min(1, globalX / totalTrackWidth));
+  const clickCssX = Math.max(0, Math.min(clientX - rect.left, rect.width));
+  const pct = Math.max(0, Math.min(1, clickCssX / rect.width));
 
   // Clean full background restore on seek to immediately erase playhead artifacts
   if (offscreenWaveCanvas && offscreenWaveCanvas.width) {
@@ -1896,12 +2449,13 @@ function seekWaveform(clientX) {
     lastPlayheadSlice = null;
   }
 
-  audioPlayer.currentTime = pct * audioPlayer.duration;
+  seekPlayback(pct * vDur);
   updateOverlays();
 }
 
 function seekSpectrogram(clientX, targetCanvas) {
-  if (!audioPlayer.duration) return;
+  const vDur = getVisualDuration();
+  if (!vDur) return;
   const rect = targetCanvas.getBoundingClientRect();
   const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width));
   const scrollLeft = specScrollArea.scrollLeft;
@@ -1921,7 +2475,7 @@ function seekSpectrogram(clientX, targetCanvas) {
     lastPlayheadSlice = null;
   }
 
-  audioPlayer.currentTime = pct * audioPlayer.duration;
+  seekPlayback(pct * vDur);
   updateOverlays();
 }
 
@@ -1972,10 +2526,16 @@ function restoreOffscreenSlice(ctx, offscreenCanvas, x, y, w, h) {
    GPU OPTIMIZED OVERLAY & PLAYHEAD RENDERING
    ========================================================================== */
 function updateOverlays() {
-  if (!audioPlayer.duration) return;
-  const cur = audioPlayer.currentTime || 0;
-  const dur = audioPlayer.duration;
-  const pct = dur > 0 ? cur / dur : 0;
+  const outLat = (typeof audioCtx !== 'undefined' && audioCtx)
+    ? (audioCtx.outputLatency || audioCtx.baseLatency || 0)
+    : 0;
+  // Compensate the REPORTED output-pipeline latency. Chromium reports this
+  // accurately; Safari/Firefox expose little or nothing, so on those browsers
+  // a small constant hardware delay can remain - no fabricated guesses.
+  const cur = Math.max(0, getPlaybackTime() - outLat);
+  const dur = getVisualDuration();
+  if (!dur) return;
+  const pct = cur / dur;
 
   timeText.innerText = `${formatTime(cur)} / ${formatTime(dur)}`;
 
@@ -1986,7 +2546,7 @@ function updateOverlays() {
   const totalTrackWidth = Math.max(cssW, Math.floor(cssW * spectroZoomFactor));
   const globalPlayX = pct * totalTrackWidth;
 
-  if (!audioPlayer.paused) {
+  if (isPlaying) {
     const specVisibleStart = specScrollArea.scrollLeft;
     const specVisibleEnd = specVisibleStart + specScrollArea.clientWidth;
     if (globalPlayX > specVisibleEnd || globalPlayX < specVisibleStart) {
@@ -2001,27 +2561,32 @@ function updateOverlays() {
 
   // SPECTROGRAM GPU OPTIMIZATION: Restore PREVIOUS dirty rect slices
   if (fullTrackSpecL && specCols) {
-    if (lastPlayheadSlice) {
+    // Viewport-relative slices are only valid for the scrollLeft they were
+    // recorded with. After any scroll/zoom those coordinates go stale: restoring
+    // them erases/reveals the WRONG strip and leaves ghost playheads away from
+    // the playing audio. Skip stale restores; a scroll change always triggers
+    // renderSpectrogramViewport() which does a full clean re-render anyway.
+    if (lastPlayheadSlice && Math.abs((lastPlayheadSlice.scrollLeft || 0) - scrollLeft) < 1) {
       restoreOffscreenSlice(specLCtx, offscreenSpecL, lastPlayheadSlice.x, 0, lastPlayheadSlice.w, renderH);
       restoreOffscreenSlice(specRCtx, offscreenSpecR, lastPlayheadSlice.x, 0, lastPlayheadSlice.w, renderH);
-      lastPlayheadSlice = null;
     }
+    lastPlayheadSlice = null;
 
-    if (lastHoverSlicesL) {
+    if (lastHoverSlicesL && Math.abs((lastHoverSlicesL.scrollLeft || 0) - scrollLeft) < 1) {
       for (let i = 0; i < lastHoverSlicesL.length; i++) {
         const r = lastHoverSlicesL[i];
         restoreOffscreenSlice(specLCtx, offscreenSpecL, r.x, r.y, r.w, r.h);
       }
-      lastHoverSlicesL = null;
     }
+    lastHoverSlicesL = null;
 
-    if (lastHoverSlicesR) {
+    if (lastHoverSlicesR && Math.abs((lastHoverSlicesR.scrollLeft || 0) - scrollLeft) < 1) {
       for (let i = 0; i < lastHoverSlicesR.length; i++) {
         const r = lastHoverSlicesR[i];
         restoreOffscreenSlice(specRCtx, offscreenSpecR, r.x, r.y, r.w, r.h);
       }
-      lastHoverSlicesR = null;
     }
+    lastHoverSlicesR = null;
   }
 
   if (viewPlayX >= 0 && viewPlayX <= renderW && fullTrackSpecL && specCols) {
@@ -2037,7 +2602,8 @@ function updateOverlays() {
 
     lastPlayheadSlice = {
       x: drawX - pad,
-      w: barW + pad * 2
+      w: barW + pad * 2,
+      scrollLeft: scrollLeft
     };
   }
 
@@ -2112,6 +2678,7 @@ function updateOverlays() {
       { x: tipX - 2, y: tipY - 16 * dpr - 2, w: txtW + boxPad * 2 + 4, h: boxH + 4 }
     ];
 
+    hoverRects.scrollLeft = scrollLeft;
     if (hoverSpectro.isLeft) {
       lastHoverSlicesL = hoverRects;
     } else {
@@ -2122,26 +2689,26 @@ function updateOverlays() {
   // WAVEFORM OVERVIEW: Layered playhead (redraw viewport from clean offscreen each frame)
   // offscreenWaveCanvas = clean full-track buffer. waveCanvas = display.
   // Each frame: draw visible viewport from offscreen (clears old playhead), then draw new playhead.
-  const waveW = waveCanvas.width;          // Full track width in DEVICE pixels
+  const waveW = waveCanvas.width;          // Track width in BACKING pixels (capped at 16384)
   const waveH = waveCanvas.height;         // 200*dpr (device pixels)
-  const wavePlayX = pct * waveW;           // Absolute playhead position in DEVICE pixels
+  const waveK = (waveTrackCssWidth > 0) ? (waveW / waveTrackCssWidth) : dpr; // backing px per CSS px
+  const wavePlayX = pct * waveW;           // Absolute playhead position in BACKING pixels
 
-  if (!audioPlayer.paused) {
+  if (isPlaying) {
     const cssWaveW = waveScrollArea.clientWidth;
+    const cssPlayX = wavePlayX / waveK;
     const waveVisibleStart = waveScrollArea.scrollLeft;
     const waveVisibleEnd = waveVisibleStart + cssWaveW;
-    const waveVisibleStartDPR = Math.round(waveVisibleStart * dpr);
-    const waveVisibleEndDPR = waveVisibleStartDPR + Math.round(cssWaveW * dpr);
-    if (wavePlayX > waveVisibleEndDPR || wavePlayX < waveVisibleStartDPR) {
-      waveScrollArea.scrollLeft = Math.max(0, wavePlayX / dpr - cssWaveW / 2);
+    if (cssPlayX > waveVisibleEnd || cssPlayX < waveVisibleStart) {
+      waveScrollArea.scrollLeft = Math.max(0, cssPlayX - cssWaveW / 2);
     }
   }
 
   // LAYER 1: Clear viewport area on waveCanvas (erases previous playhead completely)
   const waveScrollLeft = waveScrollArea.scrollLeft;
   const viewportW = waveScrollArea.clientWidth;
-  const viewportX = Math.max(0, Math.min(Math.round(waveScrollLeft * dpr), waveW - 1));
-  const viewportWidth = Math.min(Math.round(viewportW * dpr), waveW - viewportX);
+  const viewportX = Math.max(0, Math.min(Math.round(waveScrollLeft * waveK), waveW - 1));
+  const viewportWidth = Math.min(Math.round(viewportW * waveK), waveW - viewportX);
   if (viewportWidth > 0) {
     waveCtx.clearRect(viewportX, 0, viewportWidth, waveH);
   }
@@ -2155,10 +2722,10 @@ function updateOverlays() {
     }
   }
 
-  // LAYER 2: Draw NEW playhead on top (absolute track position in device pixels)
+  // LAYER 3: Draw NEW playhead on top (absolute track position in backing pixels)
   if (waveW > 0 && dur > 0) {
     const px = Math.round(wavePlayX);
-    const playheadW = Math.max(2, Math.round(2 * dpr));
+    const playheadW = Math.max(2, Math.round(2 * waveK));
     const halfW = Math.floor(playheadW / 2);
 
     waveCtx.fillStyle = '#00f3ff';
@@ -2170,7 +2737,7 @@ function updateOverlays() {
 }
 
 function renderLoop(timestamp) {
-  if (audioPlayer.paused) return;
+  if (!isPlaying) return;
 
   const delta = timestamp - lastRenderTime;
 
@@ -2237,21 +2804,32 @@ function drawGoniometer() {
 
   if (!activeGonioL || !activeGonioR) return;
 
-  const bufL = new Float32Array(activeGonioL.fftSize);
-  const bufR = new Float32Array(activeGonioR.fftSize);
+  // Reuse preallocated buffers (a fresh 2x2048 Float32Array per frame caused
+  // constant GC pressure on every animation tick).
+  if (!gonioTimeBufL || gonioBufSize !== activeGonioL.fftSize) {
+    gonioBufSize = activeGonioL.fftSize;
+    gonioTimeBufL = new Float32Array(gonioBufSize);
+    gonioTimeBufR = new Float32Array(gonioBufSize);
+  }
+  const bufL = gonioTimeBufL;
+  const bufR = gonioTimeBufR;
   activeGonioL.getFloatTimeDomainData(bufL);
   activeGonioR.getFloatTimeDomainData(bufR);
 
   let sumLR = 0, sumL2 = 0, sumR2 = 0;
   const len = bufL.length;
   gonioCtx.fillStyle = '#9d72ff';
+  // Batch all ~1000 dots into ONE path + single fill call instead of one
+  // native draw call per dot.
+  const dots = new Path2D();
   for (let i = 0; i < len; i += 2) {
     const l = bufL[i]; const r = bufR[i];
     sumLR += l * r; sumL2 += l * l; sumR2 += r * r;
     const x = cx + (r - l) * scale;
     const y = cy - (l + r) * scale;
-    gonioCtx.fillRect(x - 1, y - 1, 2, 2);
+    dots.rect(x - 1, y - 1, 2, 2);
   }
+  gonioCtx.fill(dots);
 
   const denom = Math.sqrt(sumL2 * sumR2);
   const corr = denom === 0 ? 1 : Math.max(-1, Math.min(1, sumLR / denom));
