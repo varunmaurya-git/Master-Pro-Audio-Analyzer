@@ -12,7 +12,7 @@
 > **What is it and where is it used?**  
 > A **Spectrum Analyzer (RTA)**, **Spectrogram**, and **Goniometer / Phase Scope** are essential visual metering and diagnostic tools used in audio engineering, mastering, broadcasting, telecommunications, and digital signal processing (DSP). They let you inspect an audio signal's frequency balance over time, transient energy distribution, peak loudness, and stereo phase health.
 
-**Master Pro Audio Analyzer Suite** is a zero-dependency, professional-grade real-time audio analysis studio that runs **100% inside your web browser**. Engineered from scratch using **Vanilla JavaScript, Web Audio API, Canvas 2D, and Multi-Threaded Web Workers**, it brings desktop-class metering speed, visual clarity, and ultra-low CPU/GPU efficiency straight to the web—completely free and private.
+**Master Pro Audio Analyzer Suite** is a zero-dependency, professional-grade real-time audio analysis studio that runs **100% inside your web browser**. Engineered from scratch using **Vanilla JavaScript, Web Audio API, Canvas 2D, and Multi-Threaded Web Workers**, it brings desktop-class metering speed, visual clarity, and ultra-low CPU/GPU efficiency straight to the web, completely free and private.
 
 ### 📸 Interface Preview
 
